@@ -1,0 +1,334 @@
+#!/usr/bin/python3
+"""cava3: the cava3 spectrum (same cava settings) over the album art."""
+import colorsys, math, os, select, subprocess, tempfile, threading, time
+import cairo, gi
+import numpy as np  # used for the blur
+gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, GLib, Gdk, GdkPixbuf, Pango, PangoCairo
+
+BARS, LOW, HIGH = 48, 40, 16000
+DEFAULT = (0.29, 0.29, 0.33)
+# same analysis settings as configs/third.conf
+CONF = f"""[general]
+framerate = 60
+bars = {BARS}
+lower_cutoff_freq = {LOW}
+higher_cutoff_freq = {HIGH}
+sensitivity = 100
+autosens = 1
+[input]
+method = pulse
+source = auto
+[output]
+method = raw
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = 1000
+channels = mono
+mono_option = average
+[smoothing]
+monstercat = 0
+waves = 0
+noise_reduction = 70
+"""
+state = {"bars": [0.0] * BARS, "art": None, "show": False, "title": "", "color": DEFAULT}
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return b""
+
+def text(*cmd):
+    return run(*cmd).decode(errors="replace").strip()
+
+def now_playing():
+    """Return (key, title, source) for MPD or an MPRIS player."""
+    if "[playing]" in text("mpc", "status"):
+        f = text("mpc", "current", "-f", "%file%")
+        t = text("mpc", "current", "-f", "[%title%]|[%file%]")
+        return "mpd:" + f, t, ("mpd", f)
+    for p in text("playerctl", "-l").split():
+        if text("playerctl", "-p", p, "status") == "Playing":
+            t = text("playerctl", "-p", p, "metadata", "xesam:title")
+            url = text("playerctl", "-p", p, "metadata", "mpris:artUrl")
+            page = text("playerctl", "-p", p, "metadata", "xesam:url")
+            us = text("playerctl", "-p", p, "metadata", "mpris:length")
+            seconds = int(us) / 1e6 if us.isdigit() else 0
+            return f"{p}:{t}:{url}:{page}:{us}", t, ("url", url, page, seconds)
+    return "", "", None
+
+def art_fits(art, source):
+    """Square covers, plus wide thumbnails of long videos. Never Shorts."""
+    kind, _, page, seconds = (*source, "", 0)[:4]
+    if "/shorts/" in page:
+        return False
+    ratio = art.get_width() / art.get_height()
+    if abs(ratio - 1) <= 0.03:
+        return True
+    # Shorts run 3 minutes at most; not every browser reports the page URL
+    return kind == "url" and ratio > 1.2 and seconds > 180
+
+def load_art(source):
+    if not source or not source[1]:
+        return None
+    kind, ref = source[:2]
+    if kind == "mpd":
+        data = run("mpc", "readpicture", ref) or run("mpc", "albumart", ref)
+    else:
+        data = run("curl", "-fsSL", ref)  # handles http:// and file://
+    if not data:
+        return None
+    with tempfile.NamedTemporaryFile() as f:
+        f.write(data)
+        f.flush()
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file(f.name)
+        except GLib.Error:
+            return None
+
+def solid_color(pix):
+    """Most common saturated colour, kept dark enough to show on grey."""
+    if pix is None:
+        return DEFAULT
+    small = pix.scale_simple(48, 48, GdkPixbuf.InterpType.BILINEAR)
+    px, n, stride = small.get_pixels(), small.get_n_channels(), small.get_rowstride()
+    groups = {}
+    for y in range(48):
+        for x in range(48):
+            o = y * stride + x * n
+            r, g, b = (px[o + i] / 255 for i in range(3))
+            h, s, v = colorsys.rgb_to_hsv(r, g, b)
+            if s >= 0.25 and v >= 0.2:
+                groups.setdefault(int(h * 12), []).append((h, s, v))
+    if not groups:
+        return DEFAULT
+    best = max(groups.values(), key=lambda g: sum(c[1] for c in g))
+    h, s, v = (sum(c[i] for c in best) / len(best) for i in range(3))
+    r, g, b = colorsys.hsv_to_rgb(h, s, v)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    k = min(1.0, 0.38 / lum) if lum > 0 else 1.0
+    return (r * k, g * k, b * k)
+
+def watch_song():
+    last, tries = None, 0
+    while True:
+        key, title, source = now_playing()
+        if key != last:
+            last, tries = key, 0
+            state.update(title=title, art=None, color=DEFAULT, show=False)
+        if state["art"] is None and tries < 3:  # art can arrive late
+            tries += 1
+            art = load_art(source)
+            if art:
+                state.update(art=art, color=solid_color(art),
+                             show=art_fits(art, source))
+        time.sleep(2)
+
+def read_cava():
+    """Read cava frames; restart cava if it exits or goes quiet for 3 s."""
+    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+        f.write(CONF)
+    while True:
+        proc = subprocess.Popen(["cava", "-p", f.name], stdout=subprocess.PIPE)
+        fd, rest = proc.stdout.fileno(), b""
+        while select.select([fd], [], [], 3)[0]:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            *lines, rest = (rest + chunk).split(b"\n")
+            if lines:  # only the newest frame matters, so no lag builds up
+                vals = [int(v) / 1000 for v in lines[-1].split(b";") if v]
+                if len(vals) == BARS:
+                    state["bars"] = vals
+        proc.kill()
+        proc.wait()
+        state["bars"] = [0.0] * BARS
+        time.sleep(1)
+
+def label(cr, s, x, y, size=11, ax=0.0, width=None, color=(0.08,) * 3,
+          halo=(1, 1, 1)):
+    lay = PangoCairo.create_layout(cr)
+    lay.set_font_description(Pango.FontDescription(f"Sans {size}"))
+    lay.set_text(s, -1)
+    if width:
+        lay.set_width(int(width * Pango.SCALE))
+        lay.set_ellipsize(Pango.EllipsizeMode.END)
+    w = lay.get_pixel_size()[0]
+    cr.new_path()
+    cr.move_to(x - w * ax, y)
+    PangoCairo.layout_path(cr, lay)
+    cr.set_line_width(3)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.set_source_rgba(*halo, 0.45)
+    cr.stroke_preserve()
+    cr.set_source_rgb(*color)
+    cr.fill()
+
+cache = {"key": None}
+
+def luma(c):
+    return 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+
+def box_blur(a, r):
+    """Three box passes on each axis, close to a gaussian blur."""
+    for axis in (0, 1):
+        for _ in range(3):
+            pad = [(r + 1, r) if i == axis else (0, 0) for i in range(3)]
+            c = np.cumsum(np.pad(a, pad, mode="edge"), axis=axis)
+            n = a.shape[axis]
+            a = (c.take(range(2 * r + 1, 2 * r + 1 + n), axis)
+                 - c.take(range(n), axis)) / (2 * r + 1)
+    return a
+
+def background(art, W, H):
+    """Cover-crop the art; blur grows from top to bottom. Cached per size."""
+    key = (art, W, H)
+    if cache["key"] == key:
+        return cache["surf"], cache["luma"]
+    bw = 480
+    bh = max(1, round(bw * H / W))
+    k = max(bw / art.get_width(), bh / art.get_height())
+    sw = max(bw, math.ceil(art.get_width() * k))
+    sh = max(bh, math.ceil(art.get_height() * k))
+    pic = art.scale_simple(sw, sh, GdkPixbuf.InterpType.BILINEAR)
+    n, stride = pic.get_n_channels(), pic.get_rowstride()
+    raw = np.frombuffer(pic.get_pixels().ljust(sh * stride, b"\0"), np.uint8)
+    rgb = raw.reshape(sh, stride)[:, :sw * n].reshape(sh, sw, n)[..., :3]
+    x0, y0 = (sw - bw) // 2, int((sh - bh) * 0.35)
+    crop = rgb[y0:y0 + bh, x0:x0 + bw].astype(float)
+    soft, mid, heavy = (box_blur(crop, r) for r in (4, 10, 22))
+    t = np.linspace(0, 1, bh)[:, None, None]
+    low = soft + (mid - soft) * np.clip(t * 2, 0, 1)
+    out = low + (heavy - low) * np.clip(t * 2 - 1, 0, 1)
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    small = GdkPixbuf.Pixbuf.new_from_bytes(
+        GLib.Bytes.new(out.tobytes()), GdkPixbuf.Colorspace.RGB,
+        False, 8, bw, bh, bw * 3)
+    full = small.scale_simple(W, H, GdkPixbuf.InterpType.BILINEAR)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    c = cairo.Context(surf)
+    Gdk.cairo_set_source_pixbuf(c, full, 0, 0)
+    c.paint()
+    light = float(np.median(out @ [0.299, 0.587, 0.114])) / 255
+    cache.update(key=key, surf=surf, luma=light)
+    return surf, light
+
+def contrast_color(color, bg):
+    """Keep the hue, make it clearly lighter or darker than the background."""
+    h, s, v = colorsys.rgb_to_hsv(*color)
+    if bg < 0.5:
+        c = colorsys.hsv_to_rgb(h, min(s, 0.75), 1.0)
+        need = min(0.9, bg + 0.4)
+        k = max(0.0, (need - luma(c)) / max(1e-6, 1 - luma(c)))
+        return tuple(x + (1 - x) * k for x in c)
+    c = colorsys.hsv_to_rgb(h, s, v)
+    k = min(1.0, max(0.08, bg - 0.4) / max(1e-6, luma(c)))
+    return tuple(x * k for x in c)
+
+def smooth_path(cr, pts):
+    """Catmull-Rom curve through all points."""
+    cr.line_to(*pts[0])
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[max(i - 1, 0)], pts[i]
+        p2, p3 = pts[i + 1], pts[min(i + 2, len(pts) - 1)]
+        cr.curve_to(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6,
+                    p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6,
+                    *p2)
+
+def draw(cr, W, H):
+    art, title = state["art"], state["title"]
+    if art and state["show"]:
+        surf, bg = background(art, W, H)
+        cr.set_source_surface(surf, 0, 0)
+        cr.paint()
+    else:
+        bg = 0.565
+        cr.set_source_rgb(bg, bg, bg)
+        cr.paint()
+
+    dark = bg < 0.5
+    ink = (0.97,) * 3 if dark else (0.04,) * 3
+    halo = (0, 0, 0) if dark else (1, 1, 1)
+    fill = contrast_color(state["color"], bg)
+    L, R, T, B = 48, 18, 24, 26
+    w, h = W - L - R, H - T - B
+    if w < 50 or h < 50:
+        return
+
+    fx = lambda f: L + w * math.log(f / LOW) / math.log(HIGH / LOW)
+    dy = lambda v: T + h * (1 - v)
+
+    pts = [(L + w * i / (BARS - 1), dy(v)) for i, v in enumerate(state["bars"])]
+    cr.save()
+    cr.rectangle(L, T - 8, w, h + 8)
+    cr.clip()
+    cr.move_to(L, T + h)
+    smooth_path(cr, pts)
+    cr.line_to(L + w, T + h)
+    cr.close_path()
+    cr.set_source_rgba(*fill, 0.5)
+    cr.fill()
+    cr.new_path()
+    smooth_path(cr, pts)
+    cr.set_source_rgb(*fill)
+    cr.set_line_width(2)
+    cr.stroke()
+    cr.restore()
+
+    for f in (50, 100, 200, 500, 1000, 2000, 5000, 10000):
+        x = round(fx(f)) + 0.5
+        cr.set_source_rgba(*ink, 0.35)
+        cr.set_line_width(1)
+        cr.move_to(x, T)
+        cr.line_to(x, T + h)
+        cr.stroke()
+        label(cr, f"{f//1000}k" if f >= 1000 else str(f), x, T + h + 4, 10, 0.5, color=ink, halo=halo)
+    for pct in range(0, 101, 20):
+        y = round(dy(pct / 100)) + 0.5
+        cr.set_source_rgba(*ink, 0.35)
+        cr.set_line_width(1)
+        cr.move_to(L, y)
+        cr.line_to(L + w, y)
+        cr.stroke()
+        label(cr, f"{pct}", L - 6, y - 8, 10, 1.0, color=ink, halo=halo)
+    label(cr, "%", 6, 2, 9, color=ink, halo=halo)
+    label(cr, "Hz", L - 6, T + h + 4, 10, 1.0, color=ink, halo=halo)
+
+    cr.new_path()
+    for i in range(201):
+        x = i / 200
+        ref = (0.30 + 0.03 * math.exp(-((x - 0.05) / 0.10) ** 2)
+               + 0.07 * math.exp(-((x - 0.72) / 0.12) ** 2)
+               - 0.11 * math.exp(-((x - 0.93) / 0.03) ** 2))
+        cr.line_to(L + w * x, T + h * (1 - ref))
+    cr.set_source_rgba(*halo, 0.45)
+    cr.set_line_width(4)
+    cr.stroke_preserve()
+    cr.set_source_rgb(*(ink if bg != 0.565 else (1, 1, 1)))
+    cr.set_line_width(1.8)
+    cr.stroke()
+
+    # song name: bottom left, no box
+    if title:
+        label(cr, title, L + 12, T + h - 40, 20, width=w - 24,
+              color=ink, halo=halo)
+
+def main():
+    threading.Thread(target=watch_song, daemon=True).start()
+    threading.Thread(target=read_cava, daemon=True).start()
+    GLib.set_prgname("cava3.1")
+    win = Gtk.Window(title="cava 3.1")
+    win.set_default_size(900, 500)
+    area = Gtk.DrawingArea()
+    area.connect("draw", lambda a, cr: draw(cr, a.get_allocated_width(),
+                                            a.get_allocated_height()))
+    win.add(area)
+    win.connect("destroy", Gtk.main_quit)
+    GLib.timeout_add(16, lambda: area.queue_draw() or True)
+    win.show_all()
+    Gtk.main()
+
+if __name__ == "__main__":
+    main()
