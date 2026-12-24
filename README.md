@@ -1,26 +1,52 @@
-# cava 3.1
+# Spectra
 
-A cava spectrum over blurred album art, with frequency grid lines.
+A live audio spectrum drawn over the artwork of whatever you are playing.
 
-- Uses cava for the spectrum, with a solid colour taken from the artwork
+![Spectra on Linux](screenshots/linux.png)
+
+## Features
+
+- Smooth spectrum powered by [cava](https://github.com/karlstav/cava), 40 Hz to 16 kHz
 - Album art behind the graph, blurred more towards the bottom
-- Thumbnails of videos longer than 3 minutes are shown too, Shorts are not
-- Plain grey background when there is no artwork
+- Spectrum colour picked from the artwork
+- Lines and text switch between light and dark to stay readable
+- Song title in the bottom left corner
+- Thumbnails for videos longer than 3 minutes, none for Shorts
+- Plain grey background when nothing is playing
 
-## Install (Ubuntu, Debian, Zorin)
+## Install on Linux
+
+For Ubuntu, Debian, Zorin and other apt based distros:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/farhanishrakjess-web/cava3.1/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/farhanishrakjess-web/spectra/main/linux/install.sh | bash
 ```
+
+The installer asks for your password to install dependencies with apt, then puts the app in `~/.local/bin`.
 
 ## Run
 
+Open **Spectra** from the app menu, or:
+
 ```bash
-~/.local/bin/cava3.1
+~/.local/bin/spectra
 ```
+
+## Requirements
+
+- PulseAudio or PipeWire
+- An MPRIS media player (most players and browsers) or MPD, for artwork and titles
+
+## Reading the graph
+
+The bottom axis is frequency in Hz. The left axis is level as a percentage of cava's auto-adjusted range, so it is not a calibrated decibel reading. The white or black curve is a decorative reference line.
 
 ## Uninstall
 
 ```bash
-rm ~/.local/bin/cava3.1 ~/.local/share/applications/cava3.1.desktop
+rm ~/.local/bin/spectra ~/.local/share/applications/spectra.desktop
 ```
+
+## Roadmap
+
+- Android app
